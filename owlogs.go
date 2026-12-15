@@ -1,0 +1,134 @@
+// Package owlogs ships the logs of a Laravel Go application to Owlogs.
+//
+// Register it in the application's packages:
+//
+//	Packages: []laravel.Package{owlogs.New()},
+//
+// and set OWLOGS_API_KEY. Without a key the package does nothing.
+package owlogs
+
+import (
+	"log/slog"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/queue"
+)
+
+// Version is sent in the User-Agent of every batch.
+const Version = "0.1.0"
+
+const (
+	defaultIngestURL = "https://www.owlogs.com/api/owlogs/ingest"
+	maxBatchRows     = 500
+	shaLength        = 8
+)
+
+type settings struct {
+	apiKey, url         string
+	appName             string
+	appEnv              string
+	appURL              string
+	gitSHA              string
+	minLevel            slog.Level
+	batchSize           int
+	maxRows             int
+	interval            time.Duration
+	timeout             time.Duration
+	slowQuery           time.Duration
+	httpMinStatus       int
+	logJobs             bool
+	logOutgoingFailures bool
+	ignoredPaths        []string
+	redactKeys          []string
+	sampling            map[string]float64
+}
+
+// New returns the package to list in laravel.Options.Packages.
+func New() laravel.Package { return pkg{} }
+
+type pkg struct{}
+
+// Register reads the OWLOGS_* settings and hooks the agent into the application.
+func (pkg) Register(app *laravel.Registrar) error {
+	env, cfg := app.Env(), app.Config()
+	s := readSettings(env, cfg)
+	if !env.Bool("OWLOGS_ENABLED", true) || s.apiKey == "" {
+		return nil
+	}
+
+	a := newAgent(s)
+	app.LogHandler(func(next slog.Handler) slog.Handler { return &handler{next: next, agent: a} })
+	app.Middleware(func(m *laravel.Middleware) {
+		m.Global.Prepend(&requestMiddleware{agent: a})
+		m.Web.Append(routeMiddleware{})
+		m.API.Append(routeMiddleware{})
+	})
+	if s.logJobs {
+		app.Listeners(
+			laravel.Listen[queue.JobProcessed](a.jobProcessed),
+			laravel.Listen[queue.JobFailed](a.jobFailed),
+		)
+	}
+
+	return nil
+}
+
+func readSettings(env *config.Env, cfg *config.Config) settings {
+	s := settings{
+		apiKey:              env.String("OWLOGS_API_KEY", ""),
+		url:                 env.String("OWLOGS_INGEST_URL", defaultIngestURL),
+		appName:             cfg.App.Name,
+		appEnv:              string(cfg.App.Env),
+		appURL:              cfg.App.URL,
+		gitSHA:              env.String("OWLOGS_GIT_SHA", buildRevision()),
+		minLevel:            parseLevel(env.String("OWLOGS_LEVEL", "info")),
+		batchSize:           min(max(env.Int("OWLOGS_BATCH_SIZE", 50), 1), maxBatchRows),
+		maxRows:             max(env.Int("OWLOGS_BUFFER_MAX_ROWS", 5000), 1),
+		interval:            time.Duration(max(env.Int("OWLOGS_FLUSH_INTERVAL_MS", 2000), 10)) * time.Millisecond,
+		timeout:             time.Duration(max(env.Int("OWLOGS_TIMEOUT", 10), 1)) * time.Second,
+		slowQuery:           time.Duration(env.Int("OWLOGS_SLOW_QUERY_MS", 500)) * time.Millisecond,
+		httpMinStatus:       env.Int("OWLOGS_HTTP_RESPONSE_MIN_STATUS", 400),
+		logJobs:             env.Bool("OWLOGS_AUTO_JOBS", true),
+		logOutgoingFailures: env.Bool("OWLOGS_AUTO_HTTP_CLIENT", true),
+		ignoredPaths:        list(env.String("OWLOGS_IGNORED_PATHS", "")),
+		redactKeys:          list(env.String("OWLOGS_REDACT_KEYS", defaultRedactKeys)),
+		sampling:            map[string]float64{},
+	}
+	for _, name := range levelNames {
+		if rate, ok := parseRate(env.String("OWLOGS_SAMPLE_"+name, "")); ok {
+			s.sampling[name] = rate
+		}
+	}
+
+	return s
+}
+
+func list(value string) []string {
+	var out []string
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+
+	return out
+}
+
+// buildRevision is the commit the binary was built from, when Go recorded it.
+func buildRevision() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "vcs.revision" {
+			return setting.Value[:min(len(setting.Value), shaLength)]
+		}
+	}
+
+	return ""
+}

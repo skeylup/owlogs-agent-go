@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 - 2026-12-16
 
 - `owlogs.TracerProvider` in `laravel.Options`: commands, scheduled tasks and jobs dispatching jobs join their workflow without `owlogs.Trace`; `job.started` for every attempt, `job.completed` and `job.failed` for sync jobs.
 - `event.dispatched: <Type>` for the events named with `owlogs.LogEvent[T]()`, or for all of them with `OWLOGS_AUTO_EVENT_DISPATCH=true` (off by default: it makes `model.Save` lock and read the row first); `OWLOGS_IGNORED_EVENTS`.
@@ -13,9 +13,6 @@
 - `[octane.req.leak_signal]` per request with `OWLOGS_MEMORY_TRACKING=true` (off by default).
 - Every batch carries an `X-Owlogs-Batch-Id`, kept when it is sent again: the server stores it once, which ends the duplicates of a send taken over at the end of a command.
 - A batch refused with 413 is sent again in halves instead of being dropped; `Retry-After` may be a date; rows set aside by the server are reported.
-
-## 0.1.0
-
 - First version of the agent for Laravel Go.
 - A negative or oversized `Retry-After` no longer makes the agent send in a loop.
 - The dropped-rows notice keeps its count when a send fails with a full buffer, and its columns are cut like any row.

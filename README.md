@@ -37,7 +37,8 @@ Rows are posted as gzipped JSON to `OWLOGS_INGEST_URL` (default `https://www.owl
 - the file, line and function that logged, and for errors a stack trace;
 - during a request: method, path, query, route, client IP, user agent and signed-in user ID;
 - in a job: its class, attempt, queue and connection, linked to what dispatched it (see *One workflow*);
-- `APP_NAME`, `APP_ENV`, `APP_URL` and the commit of the build.
+- `APP_NAME`, `APP_ENV`, `APP_URL` and the commit of the build;
+- the measures of the request, command, task or job, and its duration (see *Measures*).
 
 Logged by the package itself: failed responses (status 400 and above), finished and failed queued jobs, slow queries, failed outgoing requests of the HTTP client, and:
 
@@ -98,6 +99,44 @@ laravel.Options{
 ```
 
 `OWLOGS_AUTO_EVENT_DISPATCH=true` logs every event of the application without naming them, as the PHP agent does. **It is off by default because it has a cost:** with a listener for every event, Laravel Go's `model.Save` runs each update in a transaction that first reads and locks the row, for every model.
+
+## Measures
+
+Time the parts of a request, a command, a scheduled task or a job, as `Measure` does in the PHP agent:
+
+```go
+owlogs.Start(ctx, "generate_pdf", "pages", 3)
+// ...
+owlogs.Stop(ctx, "generate_pdf") // (duration, true)
+
+err := owlogs.Track(ctx, "call_api", func() error { return client.Sync(ctx) })
+
+owlogs.Checkpoint(ctx, "cache_hit", "key", "user:42") // an instant, no duration
+```
+
+The extra arguments are pairs or `slog.Attr`, as in `slog.Info`; they become the measure's `meta`, secrets masked. `Track` records the measure even when the function fails or panics. To measure the same thing from several goroutines at once, use `Track`: `Start` and `Stop` are matched by label.
+
+A row carries, in `measures`, what was recorded before it (`{label, duration_ms, meta}`), as long as that list stays under 4 KB of JSON; past that, rows logged meanwhile carry none. When the unit of work ends, the last row of its workflow still buffered gets the full list, with the unit's own measure (`request`, `command`, `scheduled_task` or `job`), and its duration if that row has none. No row is added, unless you measured something and no row of the unit can still be completed (all sent): one `owlogs.measures` row (INFO) then carries them.
+
+A sync job or a command called by another unit is measured in that unit, and adds its own `job` or `command` entry to it. Without `TracerProvider`, a sync job adds no `job` entry and a `command` entry has no name.
+
+A unit keeps 500 measures and 30 000 bytes of JSON at most (the server drops a larger list whole): measures past either limit are left out, the unit's own always stays.
+
+Once the unit of work has ended, nothing is recorded: work that goes on after the response (a goroutine of the request, say) measures nothing.
+
+A batch that failed to be sent stays in memory. If the server surely did not store it (429, 503, a refused plan, no connection), its rows are completed like any buffered row; after a timeout or another server error they are left as sent, and an `owlogs.measures` row carries your measures.
+
+| Where `Start`, `Track` and `Checkpoint` record | With `TracerProvider` | Without |
+|---|---|---|
+| Request, and the sync jobs it runs | yes | yes |
+| Queued job | yes | yes |
+| Command, scheduled task | yes | **no** |
+| Sync job run by a command or a task | in that unit | **no** |
+| Sync job run by a queued job | in that job | **no** |
+
+Elsewhere (a long-running command, a context that does not come from the unit of work) they do nothing, and `Track` still runs its function.
+
+Differences with the PHP agent: measures travel with the context you pass, not with the process; database queries are not recorded as measures; a row already sent is never completed, so with a small `OWLOGS_BATCH_SIZE` or a long unit of work, look for the full list on the `owlogs.measures` row; that row follows `OWLOGS_LEVEL` and `OWLOGS_SAMPLE_INFO` like any other.
 
 Values whose key contains `password`, `secret`, `token`, `key`, `authorization`, `cookie`, `credit_card` or `two_factor` are replaced by `********`, in attributes and in query strings. **Messages, errors and SQL are sent as written.**
 

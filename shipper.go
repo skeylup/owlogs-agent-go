@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -32,8 +33,8 @@ const (
 
 // agent buffers rows in memory and sends them in the background.
 type agent struct {
-	// jobs holds the identifiers of the queued attempts in progress.
-	jobs sync.Map
+	// attempts holds the identifiers and units of work of the queued attempts.
+	attempts attemptStore
 
 	settings     settings
 	redact       redactor
@@ -99,6 +100,9 @@ func (a *agent) push(out *row) {
 		first.Count++
 		first.FirstAt = first.LoggedAt
 		first.LastAt = out.LoggedAt
+		if len(out.Measures) > len(first.Measures) {
+			first.Measures = out.Measures
+		}
 
 		return
 	}
@@ -253,15 +257,17 @@ func (a *agent) deliver(ctx context.Context, final bool, batch []*row, body []by
 	switch {
 	case err != nil && errors.Is(ctx.Err(), context.Canceled):
 		// The final flush took over: it sends these rows again.
-		a.putBack(batch, body, id, 0)
+		a.putBack(batch, body, id, 0, false)
 	case err != nil || status >= 500 || status == http.StatusRequestTimeout:
-		a.putBack(batch, body, id, cmp.Or(answer.retryAfter, retryPause))
+		// Not stored for sure: the server's 503, or no connection at all.
+		refused := status == http.StatusServiceUnavailable || neverSent(err)
+		a.putBack(batch, body, id, cmp.Or(answer.retryAfter, retryPause), refused)
 	case answer.code == "quota_exhausted" || answer.code == "subscription_required" ||
 		status == http.StatusPaymentRequired || status == http.StatusForbidden:
 		warn("the server refused the logs (%d %s): pausing", status, answer.code)
-		a.putBack(batch, body, id, longPause)
+		a.putBack(batch, body, id, longPause, true)
 	case status == http.StatusTooManyRequests:
-		a.putBack(batch, body, id, cmp.Or(answer.retryAfter, rateLimitPause))
+		a.putBack(batch, body, id, cmp.Or(answer.retryAfter, rateLimitPause), true)
 	case status == http.StatusRequestEntityTooLarge && len(batch) > 1:
 		// Too large for the server: sent again in halves, down to one row.
 		a.mu.Lock()
@@ -310,6 +316,9 @@ func (a *agent) take(final bool) ([]*row, []byte, string) {
 		a.unsent = nil
 		if heads(a.rows, unsent.rows) {
 			a.rows = a.rows[len(unsent.rows):]
+			for _, sent := range unsent.rows {
+				sent.taken = true
+			}
 
 			return unsent.rows, unsent.body, unsent.id
 		}
@@ -350,6 +359,7 @@ func (a *agent) take(final bool) ([]*row, []byte, string) {
 	a.rows = a.rows[count:]
 	for _, sent := range batch {
 		delete(a.seen, sent.fingerprint())
+		sent.taken = true
 	}
 	if len(encoded) == 0 {
 		return nil, nil, ""
@@ -452,13 +462,27 @@ func retryAfter(header string, now time.Time) time.Duration {
 	return min(max(at.Sub(now), 0), maxRetryAfter).Round(time.Second)
 }
 
+// neverSent tells a request that failed before reaching the server.
+func neverSent(err error) bool {
+	failed, ok := errors.AsType[*net.OpError](err)
+
+	return ok && failed.Op == "dial"
+}
+
 // putBack puts a batch back at the head of the buffer, to be sent again as it
-// was after pause.
-func (a *agent) putBack(batch []*row, body []byte, id string, pause time.Duration) {
+// was after pause. The rows of a refused batch take measures again, which
+// drops the body kept (see amend).
+func (a *agent) putBack(batch []*row, body []byte, id string, pause time.Duration, refused bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pausedUntil = time.Now().Add(pause)
 	a.unsent = &unsentBatch{rows: batch, body: body, id: id}
+	for _, sent := range batch {
+		// Once in doubt, a row stays so: a later refusal says nothing of the
+		// first copy.
+		sent.maybeStored = sent.maybeStored || !refused
+		sent.taken = sent.maybeStored
+	}
 	a.rows = append(append([]*row{}, batch...), a.rows...)
 	a.trimLocked()
 	a.scheduleLocked(pause)
@@ -469,6 +493,10 @@ func (a *agent) requeue(batch []*row) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.unsent = nil
+	for _, sent := range batch {
+		// The server refused it (413).
+		sent.taken = sent.maybeStored
+	}
 	a.rows = append(append([]*row{}, batch...), a.rows...)
 	a.trimLocked()
 }

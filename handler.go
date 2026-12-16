@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.laravel.com/web"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -97,12 +98,30 @@ func (a *agent) capture(ctx context.Context, record slog.Record, attrs []slog.At
 	}()
 	if record.Level <= slog.LevelDebug {
 		switch {
-		case record.Message == commandFinished && outsideWork(ctx, attrs):
-			defer func() {
-				flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exitFlush)
-				defer cancel()
-				a.flush(flushCtx, true)
-			}()
+		case record.Message == commandFinished:
+			s, _ := trace.SpanFromContext(ctx).(*span)
+			own := s != nil && s.unit != nil
+			// The unit of work that called the command, if one did.
+			var outer *unit
+			if !own {
+				outer = a.unitOf(ctx)
+			}
+			if outer == nil && outsideWork(ctx, attrs) {
+				defer func() {
+					flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exitFlush)
+					defer cancel()
+					a.flush(flushCtx, true)
+				}()
+			}
+			switch {
+			case own:
+				// Deferred after the flush, so it runs before it: the
+				// command's span ends once its rows are gone.
+				s.unit.confirm("command", map[string]any{"command": s.name})
+				defer func() { a.finishUnit(ctx, s.unit, time.Since(s.unit.started), nil) }()
+			case outer != nil:
+				outer.add(calledCommand(s, attrs), false)
+			}
 		case record.Message == queryLine:
 			a.slowQuery(ctx, attrs)
 		case outgoingLine.MatchString(record.Message):
@@ -116,6 +135,22 @@ func (a *agent) capture(ctx context.Context, record slog.Record, attrs []slog.At
 	out := a.newRow(ctx, record.Level, record.Message, record.Time)
 	a.describe(ctx, out, record.PC, attrs)
 	a.push(out)
+}
+
+// calledCommand is the measure of a command another unit of work called, from
+// its span and the framework's line about its end. Only its span has its name:
+// without TracerProvider the measure has none.
+func calledCommand(s *span, attrs []slog.Attr) measure {
+	meta := map[string]any{}
+	if s != nil && s.name != "" {
+		meta["command"] = s.name
+	}
+	var duration time.Duration
+	if value, ok := find(attrs, "duration_ms"); ok && value.Kind() == slog.KindFloat64 {
+		duration = time.Duration(value.Float64() * float64(time.Millisecond))
+	}
+
+	return entry("command", duration, meta)
 }
 
 // outsideWork tells a command of the process from one a request or a job

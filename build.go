@@ -108,6 +108,10 @@ func (a *agent) newRow(ctx context.Context, level slog.Level, message string, at
 		}
 	}
 
+	if u := a.unitOf(ctx); u != nil {
+		out.unit, out.Measures = u, u.snapshot()
+	}
+
 	return out
 }
 

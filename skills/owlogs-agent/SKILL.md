@@ -25,6 +25,21 @@ laravel.Run(laravel.Options{
 
 Every new event worth following gets a listener in `laravel.Options.Listeners`: `owlogs.LogEvent[events.OrderPlaced]()`. Do not turn on `OWLOGS_AUTO_EVENT_DISPATCH` without saying what it costs: every `model.Save` then reads and locks the row in a transaction.
 
+## Measures
+
+Time what may be slow (external calls, exports, heavy computation) instead of logging its duration:
+
+```go
+err := owlogs.Track(ctx, "stripe.charge", func() error { return charge(ctx) })
+owlogs.Start(ctx, "generate_pdf")
+owlogs.Stop(ctx, "generate_pdf")
+owlogs.Checkpoint(ctx, "cache_hit", "key", key)
+```
+
+- Keep labels stable (no IDs in them): Owlogs compares them across requests. Put what varies in the extra pairs, never secrets.
+- Pass the context of the request or job. Without `TracerProvider`, commands and scheduled tasks record nothing.
+- Do not measure the request, command, task or job itself: the package does.
+
 ## Writing code
 
 - Always log with the context: `slog.InfoContext(ctx, …)`. A row logged without it belongs to no workflow.

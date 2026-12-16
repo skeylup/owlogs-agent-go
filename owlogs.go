@@ -16,11 +16,12 @@ import (
 	"go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/queue"
+	"go.laravel.com/schedule"
 	"go.laravel.com/web"
 )
 
 // Version is sent in the User-Agent of every batch.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const (
 	defaultIngestURL = "https://www.owlogs.com/api/owlogs/ingest"
@@ -56,6 +57,8 @@ type settings struct {
 	ignoredPaths        []string
 	redactKeys          []string
 	sampling            map[string]float64
+	// syncConnections are the queue connections of the sync driver.
+	syncConnections map[string]bool
 }
 
 // New returns the package to list in laravel.Options.Packages.
@@ -84,11 +87,11 @@ func (pkg) Register(app *laravel.Registrar) error {
 	if s.validationFailed {
 		app.Errors(web.Errors{Respond: a.validationFailed})
 	}
+	// Also without OWLOGS_AUTO_JOBS: it ends the job's measures.
+	app.Listeners(laravel.Listen[queue.JobProcessed](a.jobProcessed))
+	app.Listeners(laravel.Listen[schedule.TaskStarting](a.taskStarting))
 	if s.logJobs {
-		app.Listeners(
-			laravel.Listen[queue.JobProcessed](a.jobProcessed),
-			laravel.Listen[queue.JobFailed](a.jobFailed),
-		)
+		app.Listeners(laravel.Listen[queue.JobFailed](a.jobFailed))
 	}
 
 	if s.logEvents {
@@ -128,6 +131,12 @@ func readSettings(env *config.Env, cfg *config.Config) settings {
 		ignoredPaths:        list(env.String("OWLOGS_IGNORED_PATHS", "")),
 		redactKeys:          list(env.String("OWLOGS_REDACT_KEYS", defaultRedactKeys)),
 		sampling:            map[string]float64{},
+		syncConnections:     map[string]bool{},
+	}
+	for name, connection := range cfg.Queue.Connections {
+		if connection.Driver == "sync" {
+			s.syncConnections[name] = true
+		}
 	}
 	for _, name := range levelNames {
 		if rate, ok := parseRate(env.String("OWLOGS_SAMPLE_"+name, "")); ok {

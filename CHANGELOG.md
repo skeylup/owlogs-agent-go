@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 - 2026-12-16
+
+- Measures: `owlogs.Start`, `owlogs.Stop`, `owlogs.Track` and `owlogs.Checkpoint`, sent in the `measures` of the rows. Commands and scheduled tasks need `owlogs.TracerProvider`.
+- Every request, command, scheduled task and queued job gets a measure of its own (`request`, `command`, `scheduled_task`, `job`): the last row of its workflow still buffered carries the full list and the duration. An `owlogs.measures` row is added only for your own measures when no row is left to carry them.
+- A sync job or a command called by another unit adds its `job` or `command` entry to that unit's measures.
+- Limits: 500 measures and 30 000 bytes per unit; rows logged before the unit ends copy the list only while it is under 4 KB.
+
 ## 0.1.0 - 2026-12-16
 
 - `owlogs.TracerProvider` in `laravel.Options`: commands, scheduled tasks and jobs dispatching jobs join their workflow without `owlogs.Trace`; `job.started` for every attempt, `job.completed` and `job.failed` for sync jobs.

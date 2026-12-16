@@ -52,8 +52,13 @@ func (m *requestMiddleware) Handle(r *web.Request, next web.Next) *web.Response 
 	state.span = cmp.Or(executionSpan(ctx), state.span)
 	ctx = log.WithHidden(ctx, hiddenTrace, traceID(r.ID()))
 	ctx = log.WithHidden(ctx, hiddenSpan, state.span)
+	work := newUnit("request", map[string]any{})
+	ctx = context.WithValue(ctx, unitKey{}, work)
 
 	scoped := r.WithContext(ctx)
+	// Deferred before the memory's row, so that this row is there to carry
+	// the measures.
+	defer func() { m.agent.finishUnit(scoped.Context(), work, time.Since(started), nil) }()
 	res := next(scoped)
 
 	status := http.StatusOK

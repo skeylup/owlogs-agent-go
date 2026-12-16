@@ -9,7 +9,9 @@ import (
 
 	"go.laravel.com/log"
 	"go.laravel.com/queue"
+	"go.laravel.com/schedule"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // attemptOf returns the running job, or nil outside one (queue.AttemptOf
@@ -54,15 +56,22 @@ func (a *agent) jobColumns(ctx context.Context, job queue.JobInfo, out *row) {
 	}
 	out.SpanID = jobSpan(string(job.ID), job.Attempt)
 	out.ParentSpanID, _ = log.Hidden[string](ctx, hiddenSpan)
-	if kept, ok := a.jobs.Load(string(job.ID)); ok {
-		ids := kept.(attemptIDs)
-		out.TraceID, out.SpanID, out.ParentSpanID = ids.trace, ids.span, ids.parent
+	state, _ := a.attempts.get(string(job.ID))
+	if state.unit != nil {
+		out.unit, out.Measures = state.unit, state.unit.snapshot()
+	}
+	if state.hasIDs {
+		out.TraceID, out.SpanID, out.ParentSpanID = state.ids.trace, state.ids.span, state.ids.parent
 	}
 }
 
 func (a *agent) jobProcessed(ctx context.Context, event queue.JobProcessed) error {
-	// The last event of an attempt.
-	defer a.jobs.Delete(string(event.Job.ID))
+	// The last event of an attempt. After the rows about the attempt, so that the last one carries its
+	// measures.
+	defer a.finishJob(ctx, event)
+	if !a.settings.logJobs {
+		return nil
+	}
 	switch {
 	case event.Outcome == queue.Succeeded:
 		a.event(ctx, slog.LevelInfo, "job.completed: "+event.Job.Name, func(out *row) {
@@ -77,6 +86,27 @@ func (a *agent) jobProcessed(ctx context.Context, event queue.JobProcessed) erro
 			out.DurationMS = event.Duration.Milliseconds()
 			out.Context = jobContext(event.Job)
 		})
+	}
+
+	return nil
+}
+
+// finishJob ends the unit of work of a queued attempt.
+func (a *agent) finishJob(ctx context.Context, event queue.JobProcessed) {
+	id := string(event.Job.ID)
+	work := newUnit("job", map[string]any{"job": event.Job.Name})
+	if state, _ := a.attempts.get(id); state.unit != nil {
+		work = state.unit
+	}
+	a.finishUnit(ctx, work, event.Duration, func(out *row) { a.jobColumns(ctx, event.Job, out) })
+	a.attempts.end(id, event.Job.Attempt)
+}
+
+// taskStarting names the unit of a task of schedule:work, whose span has
+// nothing above it to say so.
+func (a *agent) taskStarting(ctx context.Context, event schedule.TaskStarting) error {
+	if s, ok := trace.SpanFromContext(ctx).(*span); ok && s.unit != nil {
+		s.unit.confirm("scheduled_task", map[string]any{"task": event.Task.Name})
 	}
 
 	return nil
@@ -112,9 +142,10 @@ func (a *agent) jobFailed(ctx context.Context, event queue.JobFailed) error {
 // events: they are raised outside the attempt's span.
 type attemptIDs struct{ trace, span, parent string }
 
-// jobStarted logs the attempt whose span just started (TracerProvider only).
-func (a *agent) jobStarted(ctx context.Context, s *span, name string, attributes []attribute.KeyValue) {
-	job := &jobRun{ctx: ctx, name: name, started: time.Now()}
+// jobStarted logs the attempt whose span just started (TracerProvider only),
+// and returns the context the attempt runs with.
+func (a *agent) jobStarted(ctx context.Context, s *span, name string, attributes []attribute.KeyValue) context.Context {
+	job := &jobRun{name: name, started: time.Now()}
 	for _, attr := range attributes {
 		switch attr.Key {
 		case "messaging.system":
@@ -127,12 +158,21 @@ func (a *agent) jobStarted(ctx context.Context, s *span, name string, attributes
 	}
 	if job.id == "" {
 		// A consumer span the application started itself.
-		return
+		return ctx
 	}
 	s.job = job
-	if !a.settings.logJobs {
-		return
+	// A sync job called by another unit of work is measured in it.
+	var work *unit
+	if outer, _ := ctx.Value(unitKey{}).(*unit); !job.sync || outer == nil {
+		work = newUnit("job", map[string]any{"job": name})
+		ctx = context.WithValue(ctx, unitKey{}, work)
+		if job.sync {
+			s.unit = work
+		}
+	} else {
+		s.outer = outer
 	}
+	job.ctx = ctx
 	if !job.sync {
 		ids := attemptIDs{}
 		ids.trace, _ = log.Hidden[string](ctx, hiddenTrace)
@@ -142,15 +182,23 @@ func (a *agent) jobStarted(ctx context.Context, s *span, name string, attributes
 			// Dispatched without a span: Trace's identifiers tell.
 			ids.parent, _ = log.Hidden[string](ctx, hiddenSpan)
 		}
-		a.jobs.Store(job.id, ids)
+		a.attempts.put(attemptState{id: job.id, unit: work, ids: ids, hasIDs: true})
 	}
-	a.event(ctx, slog.LevelInfo, "job.started: "+name, job.columns)
+	if a.settings.logJobs {
+		a.event(ctx, slog.LevelInfo, "job.started: "+name, job.columns)
+	}
+
+	return ctx
 }
 
 // jobEnded logs how a sync job ended: the worker's events tell it for the
 // queued ones.
 func (a *agent) jobEnded(s *span) {
 	job := s.job
+	// Before the row about its end, which carries it.
+	if s.outer != nil {
+		s.outer.add(entry("job", time.Since(job.started), map[string]any{"job": job.name}), false)
+	}
 	if !job.sync || !a.settings.logJobs {
 		return
 	}

@@ -113,9 +113,26 @@ func (t *tracer) Start(ctx context.Context, name string, options ...trace.SpanSt
 		s.context = s.context.WithTraceState(state)
 	}
 	ctx = trace.ContextWithSpan(ctx, s)
+	// What a command's span is named after.
+	if kind == trace.SpanKindUnspecified {
+		s.name = name
+	}
 
 	if kind == trace.SpanKindConsumer {
-		a.jobStarted(ctx, s, name, config.Attributes())
+		ctx = a.jobStarted(ctx, s, name, config.Attributes())
+	} else if kind == trace.SpanKindUnspecified && (task || above == nil && ctx.Value(unitKey{}) == nil) {
+		// A task of schedule:run, or a span with nothing above it: a command
+		// or a task, which "command finished" or TaskStarting will tell. A
+		// command called by a unit of work is one measure of it, added at its
+		// "command finished" line.
+		s.unit = newUnit("", nil)
+		if task {
+			s.unit.confirm("scheduled_task", map[string]any{"task": name})
+		}
+		ctx = context.WithValue(ctx, unitKey{}, s.unit)
+	}
+	if s.unit != nil {
+		s.unitContext = ctx
 	}
 
 	return ctx, s
@@ -154,7 +171,13 @@ type span struct {
 	// scheduler is set on the span of the schedule:run command.
 	scheduler bool
 	// job is set on the span of a job's attempt.
-	job *jobRun
+	job  *jobRun
+	name string
+	// unit is the unit of work this span started, with its context.
+	unit        *unit
+	unitContext context.Context
+	// outer is the unit of work a sync job runs inside, on its span.
+	outer *unit
 	// failure is the description the span was marked as failed with.
 	failure atomic.Pointer[string]
 }
@@ -170,8 +193,16 @@ func (s *span) SetStatus(code codes.Code, description string) {
 
 func (s *span) End(options ...trace.SpanEndOption) {
 	s.Span.End(options...)
-	if a := registered.Load(); a != nil && s.job != nil {
+	a := registered.Load()
+	if a == nil {
+		return
+	}
+	if s.job != nil {
 		a.jobEnded(s)
+	}
+	// A command's unit has already ended, at its "command finished" line.
+	if s.unit != nil {
+		a.finishUnit(s.unitContext, s.unit, time.Since(s.unit.started), nil)
 	}
 }
 

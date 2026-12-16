@@ -45,6 +45,14 @@ type row struct {
 	Runtime         string         `json:"runtime"`
 	Frames          []frame        `json:"frames,omitempty"`
 	SuppressedCount int            `json:"suppressed_count,omitempty"`
+	Measures        []measure      `json:"measures,omitempty"`
+	// unit is the unit of work the row was logged in, or nil.
+	unit *unit
+	// taken rows no longer change: they are in a batch being sent, or were in
+	// one the server may have stored.
+	taken bool
+	// maybeStored rows were sent without the server saying it refused them.
+	maybeStored bool
 	// lost is how many rows a dropped-rows notice stands for.
 	lost int
 	// distinct rows are never merged with an identical one (validation.failed).

@@ -15,7 +15,10 @@ List the package in `bootstrap/app.go`:
 ```go
 import owlogs "github.com/skeylup/owlogs-agent-go"
 
-Packages: []laravel.Package{owlogs.New()},
+laravel.Run(laravel.Options{
+	Packages:       []laravel.Package{owlogs.New()},
+	TracerProvider: owlogs.TracerProvider(nil), // read "One workflow" before leaving it out
+})
 ```
 
 and set your key:
@@ -33,10 +36,68 @@ Rows are posted as gzipped JSON to `OWLOGS_INGEST_URL` (default `https://www.owl
 - the message, level and time, and the attributes of the record and of `log.With`;
 - the file, line and function that logged, and for errors a stack trace;
 - during a request: method, path, query, route, client IP, user agent and signed-in user ID;
-- in a job: its class, attempt, queue and connection, linked to the request that dispatched it;
+- in a job: its class, attempt, queue and connection, linked to what dispatched it (see *One workflow*);
 - `APP_NAME`, `APP_ENV`, `APP_URL` and the commit of the build.
 
-Logged by the package itself: failed responses (status 400 and above), finished and failed queued jobs, slow queries, failed outgoing requests of the HTTP client.
+Logged by the package itself: failed responses (status 400 and above), finished and failed queued jobs, slow queries, failed outgoing requests of the HTTP client, and:
+
+- `validation.failed: <METHOD> <path>` (WARNING) for a request refused by validation, whether it answers 422 JSON or redirects back: the failing field names, up to 2 messages per field (200 characters, those of sensitive fields masked) and counters, never the submitted values. Each submit is its own row, so Owlogs can spot rage submits.
+- `job.released_after_exception: <job>` (WARNING) when an attempt fails and the job goes back to the queue, and `job.timed_out: <job>` (ERROR) when a job fails for good on its timeout.
+- With `OWLOGS_MEMORY_TRACKING=true`, `[octane.req.leak_signal]` (WARNING, `delta_mb`) when the heap grew by more than `OWLOGS_LEAK_THRESHOLD_MB` during a request, for Owlogs' memory tool. Off by default: the heap is the process's, so requests served at the same time add up.
+
+## One workflow
+
+Owlogs does not only list log lines: it groups everything one request, command or scheduled task causes (events, sync and queued jobs, the jobs those dispatch) into one workflow. The rows share a `trace_id`; each execution has its own `span_id` and names its dispatcher in `parent_span_id`.
+
+**Add `TracerProvider` to `laravel.Options`.** Laravel Go gives packages no hook when a command, a task or a job starts; it only opens a span for each. `owlogs.TracerProvider` uses those spans, so nothing else has to change in your code. It exports nothing.
+
+```go
+TracerProvider: owlogs.TracerProvider(nil),
+```
+
+| | With `TracerProvider` | Without |
+|---|---|---|
+| Request and its jobs | automatic | automatic |
+| Command or scheduled task and its jobs (each task of `schedule:run` is a workflow) | automatic | `ctx = owlogs.Trace(ctx)` before dispatching, **else the jobs are separate workflows** |
+| Job dispatched by a job | automatic | `ctx = owlogs.Trace(ctx)` in the job, else the second one hangs one level too high |
+| `job.started` | every attempt | none |
+| `job.completed` / `job.failed` of a sync job | yes | none |
+
+A long-running command (`LongRunning()`, such as a daemon) is not one workflow, and Laravel Go opens no span for it: call `owlogs.Trace` on each unit of work before dispatching from it, `TracerProvider` or not.
+
+Without it:
+
+```go
+func (ImportStock) Run(ctx context.Context, _ *console.Console) error {
+	ctx = owlogs.Trace(ctx) // the command, and the jobs it dispatches, are one workflow
+	_, err := queue.Dispatch(ctx, UpdatePrices{})
+	return err
+}
+
+func (UpdatePrices) Handle(ctx context.Context) error {
+	ctx = owlogs.Trace(ctx) // the next job hangs under this one, not under the command
+	_, err := queue.Dispatch(ctx, NotifyShop{})
+	return err
+}
+```
+
+**If your application already exports OpenTelemetry traces**, `TracerProvider(nil)` would replace the exporter Laravel builds from the `OTEL_*` variables. Pass your own provider instead, which keeps receiving every span: `owlogs.TracerProvider(yourProvider)`. If you rely on the `OTEL_*` variables, leave `TracerProvider` out: a command and its jobs still share their `trace_id`, without the parent links.
+
+Turning tracing on has effects of its own: Laravel Go creates a span for each database, cache and Redis call, adds `trace_id` and `span_id` to the application's log lines, and sends `traceparent` and `tracestate` (which holds Owlogs' two identifiers) on the outgoing requests of its HTTP client.
+
+**Not available in Laravel Go:** a `job.dispatched` line. The framework tells packages nothing when a job is dispatched. The job shows in the workflow when it starts (`job.started`), under whoever dispatched it.
+
+### Events
+
+Name the events to see in their workflow, as `event.dispatched: <Type>` rows with their exported fields (sensitive keys masked, fields left out above 4 KB):
+
+```go
+laravel.Options{
+	Listeners: []laravel.Listener{owlogs.LogEvent[events.OrderPlaced]()},
+}
+```
+
+`OWLOGS_AUTO_EVENT_DISPATCH=true` logs every event of the application without naming them, as the PHP agent does. **It is off by default because it has a cost:** with a listener for every event, Laravel Go's `model.Save` runs each update in a transaction that first reads and locks the row, for every model.
 
 Values whose key contains `password`, `secret`, `token`, `key`, `authorization`, `cookie`, `credit_card` or `two_factor` are replaced by `********`, in attributes and in query strings. **Messages, errors and SQL are sent as written.**
 
@@ -51,8 +112,17 @@ Values whose key contains `password`, `secret`, `token`, `key`, `authorization`,
 | `OWLOGS_IGNORED_PATHS` | | Paths whose failed responses are not logged, such as `broadcasting/*` |
 | `OWLOGS_HTTP_RESPONSE_MIN_STATUS` | `400` | First status logged |
 | `OWLOGS_SLOW_QUERY_MS` | `500` | Slow query threshold, `0` to turn off |
-| `OWLOGS_AUTO_JOBS` | `true` | Finished and failed jobs |
+| `OWLOGS_AUTO_ROUTE_MATCHED` | `true` | One `route.matched` line per request, which puts it in its workflow |
+| `OWLOGS_AUTO_JOBS` | `true` | Started, finished and failed jobs |
+| `OWLOGS_AUTO_EVENT_DISPATCH` | `false` | `event.dispatched` for every event of the application (read *Events* first) |
+| `OWLOGS_IGNORED_EVENTS` | | Events left out, such as `events.Heartbeat*` |
 | `OWLOGS_AUTO_HTTP_CLIENT` | `true` | Failed outgoing requests |
+| `OWLOGS_AUTO_VALIDATION_FAILED` | `true` | `validation.failed` rows; `false` keeps the plain `http.response` line |
+| `OWLOGS_AUTO_VALIDATION_MESSAGES` | `true` | Messages in `validation.failed`; `false` sends the field names only |
+| `OWLOGS_AUTO_JOB_RELEASED_AFTER_EXCEPTION` | `true` | Attempts that failed and will be retried |
+| `OWLOGS_AUTO_JOB_TIMED_OUT` | `true` | Jobs that failed on their timeout |
+| `OWLOGS_MEMORY_TRACKING` | `false` | Leak signals per request |
+| `OWLOGS_LEAK_THRESHOLD_MB` | `5` | Heap growth that makes a leak signal |
 | `OWLOGS_SAMPLE_<LEVEL>` | `1` | Share of the rows of a level that is kept, `0` to `1` |
 | `OWLOGS_BATCH_SIZE` | `50` | Rows that trigger a send |
 | `OWLOGS_FLUSH_INTERVAL_MS` | `2000` | Longest wait before a send |
@@ -64,7 +134,7 @@ To see slow queries, failed outgoing requests and the end of commands, the packa
 
 ## Delivery
 
-Rows are buffered in memory and sent in the background, never during the request. They are sent when a command ends, `serve` and `queue:work` included. A process that crashes or is killed loses what it had not sent yet.
+Rows are buffered in memory and sent in the background, never during the request. Each batch carries an `X-Owlogs-Batch-Id`; a batch sent again (a timeout, a 5xx, a command taking over a send in flight) keeps its id, so the server stores it once. A batch refused as too large (413) is sent again in halves, down to one row; `Retry-After` (seconds or a date) sets the pause after a 429 or a 5xx; rows the server sets aside in an accepted batch are reported on stderr. They are sent when a command ends, `serve` and `queue:work` included. A process that crashes or is killed loses what it had not sent yet.
 
 ## Development
 
@@ -73,6 +143,10 @@ go test ./...
 ```
 
 On macOS, add `-ldflags=-linkmode=external` if a test binary fails with `missing LC_UUID`.
+
+## Contributing
+
+This repository is a published copy, rewritten at each release: pull requests are not merged here. Please open an issue instead.
 
 ## License
 

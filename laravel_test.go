@@ -20,8 +20,12 @@ import (
 	"go.laravel.com/log"
 	"go.laravel.com/queue"
 	"go.laravel.com/routing"
+	"go.laravel.com/validation"
 	"go.laravel.com/web"
 )
+
+// hog keeps what /hog allocates, as a leak would.
+var hog [][]byte
 
 type report struct{ fail bool }
 
@@ -57,6 +61,21 @@ func routes(route *routing.Router, _ *config.Config) {
 	}).Name("orders.show")
 	route.Get("/missing", func(*web.Request) *web.Response { return web.Abort(404) })
 	route.Get("/boom", func(*web.Request) *web.Response { panic("kaboom") })
+	route.Get("/hog", func(*web.Request) *web.Response {
+		hog = append(hog, make([]byte, 64<<20))
+
+		return web.Text("ok")
+	}).Name("hog")
+	route.Post("/signup", func(*web.Request) *web.Response {
+		var invalid validation.Errors
+		invalid.Add("email", "The email field is required.")
+		invalid.Add("email", "The email must be valid.")
+		invalid.Add("email", "A third message is not kept.")
+		invalid.Add("password", "hunter2 is too short.")
+		invalid.Add("name", strings.Repeat("é", 300))
+
+		return web.InvalidErrors(invalid)
+	}).Name("signup")
 }
 
 func boot(t *testing.T, fake *fakeOwlogs, env map[string]string, command *report) *laraveltest.Client {

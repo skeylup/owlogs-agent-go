@@ -19,6 +19,10 @@ type fakeOwlogs struct {
 	headers []http.Header
 	// status answers the next requests, 202 once it is empty.
 	status []int
+	// replies take over the next requests, before status does.
+	replies []http.HandlerFunc
+	// batches holds the size of every batch received, accepted or not.
+	batches []int
 }
 
 func newFake(t *testing.T) *fakeOwlogs {
@@ -40,8 +44,18 @@ func newFake(t *testing.T) *fakeOwlogs {
 			return
 		}
 		f.mu.Lock()
-		defer f.mu.Unlock()
 		f.headers = append(f.headers, r.Header.Clone())
+		f.batches = append(f.batches, len(batch.Logs))
+		if len(f.replies) > 0 {
+			reply := f.replies[0]
+			f.replies = f.replies[1:]
+			// A reply may hang, so it runs without the lock.
+			f.mu.Unlock()
+			reply(w, r)
+
+			return
+		}
+		defer f.mu.Unlock()
 		if len(f.status) > 0 {
 			w.WriteHeader(f.status[0])
 			f.status = f.status[1:]
@@ -61,6 +75,24 @@ func (f *fakeOwlogs) received() []map[string]any {
 	defer f.mu.Unlock()
 
 	return append([]map[string]any{}, f.rows...)
+}
+
+func (f *fakeOwlogs) requests() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]int{}, f.batches...)
+}
+
+// waitFor polls until done, for at most five seconds.
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if done() {
+			return
+		}
+	}
+	t.Fatalf("still waiting for %s", what)
 }
 
 // wait returns the row whose message starts with prefix.

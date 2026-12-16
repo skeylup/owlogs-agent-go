@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.laravel.com/auth"
@@ -31,7 +32,11 @@ type requestState struct {
 	request *web.Request
 	route   web.Route
 	span    string
-	user    string
+	// user holds a string. A goroutine of the request may read it while the
+	// response is being finished.
+	user atomic.Value
+	// validation is set once the request logged validation.failed.
+	validation atomic.Bool
 }
 
 type requestMiddleware struct{ agent *agent }
@@ -40,8 +45,11 @@ type requestMiddleware struct{ agent *agent }
 // logs the responses that failed.
 func (m *requestMiddleware) Handle(r *web.Request, next web.Next) *web.Response {
 	started := time.Now()
+	memory := m.agent.memoryAtStart()
 	state := &requestState{request: r, span: newSpanID()}
 	ctx := context.WithValue(r.Context(), requestKey{}, state)
+	// With TracerProvider the request's span already has its execution.
+	state.span = cmp.Or(executionSpan(ctx), state.span)
 	ctx = log.WithHidden(ctx, hiddenTrace, traceID(r.ID()))
 	ctx = log.WithHidden(ctx, hiddenSpan, state.span)
 
@@ -52,7 +60,8 @@ func (m *requestMiddleware) Handle(r *web.Request, next web.Next) *web.Response 
 	if res != nil {
 		status = cmp.Or(res.Status, http.StatusOK)
 	}
-	if status >= m.agent.settings.httpMinStatus && !m.agent.ignored(r.URL.Path) {
+	defer m.agent.memoryAtEnd(scoped.Context(), state, memory)
+	if status >= m.agent.settings.httpMinStatus && !state.validation.Load() && !m.agent.ignored(r.URL.Path) {
 		level := slog.LevelWarn
 		if status >= http.StatusInternalServerError {
 			level = slog.LevelError
@@ -65,14 +74,18 @@ func (m *requestMiddleware) Handle(r *web.Request, next web.Next) *web.Response 
 	return res
 }
 
-// routeMiddleware runs after routing, when the route is known.
-type routeMiddleware struct{}
+// routeMiddleware runs after routing, when the route is known. Its row puts
+// every request in its workflow, whatever the request logs itself.
+type routeMiddleware struct{ agent *agent }
 
-func (routeMiddleware) Handle(r *web.Request, next web.Next) *web.Response {
+func (m routeMiddleware) Handle(r *web.Request, next web.Next) *web.Response {
 	if state, ok := r.Context().Value(requestKey{}).(*requestState); ok {
 		state.route = r.Route()
+		if m.agent.settings.logRoutes && !m.agent.ignored(r.URL.Path) {
+			m.agent.event(r.Context(), slog.LevelInfo, "route.matched: "+r.Method+" "+r.URL.Path, nil)
+		}
 		res := next(r)
-		state.user = userID(r.Context())
+		state.user.Store(userID(r.Context()))
 
 		return res
 	}
@@ -106,7 +119,8 @@ func (a *agent) fromRequest(ctx context.Context, state *requestState, out *row) 
 	out.RouteAction = state.route.URI
 	out.IP = r.IP()
 	out.UserAgent = r.UserAgent()
-	out.UserID = cmp.Or(userID(ctx), state.user)
+	signedIn, _ := state.user.Load().(string)
+	out.UserID = cmp.Or(userID(ctx), signedIn)
 }
 
 // userID is the signed-in user, or "" for a guest or an app without sessions.

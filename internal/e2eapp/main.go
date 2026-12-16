@@ -15,7 +15,8 @@ import (
 
 func main() {
 	laravel.Run(laravel.Options{
-		Packages: []laravel.Package{owlogs.New()},
+		Packages:       []laravel.Package{owlogs.New()},
+		TracerProvider: owlogs.TracerProvider(nil),
 		Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
 			route.Get("/hello", func(r *web.Request) *web.Response {
 				slog.InfoContext(r.Context(), "hello from the app", "password", "hunter2")

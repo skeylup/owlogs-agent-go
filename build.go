@@ -1,7 +1,9 @@
 package owlogs
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"runtime"
@@ -11,6 +13,7 @@ import (
 
 	"go.laravel.com/log"
 	"go.laravel.com/web"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -70,7 +73,7 @@ func (a *agent) newRow(ctx context.Context, level slog.Level, message string, at
 	s := a.settings
 	out := &row{
 		Message: cut(message, maxTextSize), Level: number, LevelName: name, LoggedAt: stamp(at),
-		Count: 1, Channel: "laravel", Runtime: "go", Origin: "cli", TraceID: a.processTrace,
+		Count: 1, Channel: "laravel", Runtime: "go", Origin: "cli", TraceID: cmp.Or(spanTrace(ctx), a.processTrace),
 		AppName: s.appName, AppEnv: s.appEnv, AppURL: s.appURL, GitSHA: s.gitSHA,
 	}
 	if attempt := attemptOf(ctx); attempt != nil {
@@ -80,6 +83,29 @@ func (a *agent) newRow(ctx context.Context, level slog.Level, message string, at
 		a.fromRequest(ctx, state, out)
 	} else if id := web.RequestID(ctx); id != "" {
 		out.Origin, out.TraceID = "http", traceID(id)
+	} else if trace, ok := log.Hidden[string](ctx, hiddenTrace); ok {
+		out.TraceID = trace
+		span, _ := log.Hidden[string](ctx, hiddenSpan)
+		if ctx.Value(tracedKey{}) != nil {
+			// A command or a task that called Trace.
+			out.SpanID = span
+		} else {
+			// What a job was handed, outside its attempt: the worker
+			// reporting the job's error.
+			out.Origin, out.ParentSpanID = "queue", span
+		}
+	}
+
+	// With TracerProvider, the span says which execution logs the row.
+	if execution, dispatcher := executionOf(trace.SpanContextFromContext(ctx)); execution != "" {
+		out.SpanID = execution
+		// A job dispatched without a span keeps what Trace handed it.
+		out.ParentSpanID = cmp.Or(dispatcher, out.ParentSpanID)
+		if job := spanJob(ctx); job != nil && attemptOf(ctx) == nil {
+			// Outside the attempt: the job's start, or the worker
+			// reporting its error.
+			job.columns(out)
+		}
 	}
 
 	return out
@@ -202,6 +228,10 @@ func stringify(value any) string {
 		return strconv.FormatInt(v, 10)
 	case float64:
 		return strconv.FormatFloat(v, 'f', -1, 64)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case json.Number:
+		return v.String()
 	default:
 		return ""
 	}

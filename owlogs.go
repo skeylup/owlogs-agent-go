@@ -16,6 +16,7 @@ import (
 	"go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/queue"
+	"go.laravel.com/web"
 )
 
 // Version is sent in the User-Agent of every batch.
@@ -40,7 +41,17 @@ type settings struct {
 	timeout             time.Duration
 	slowQuery           time.Duration
 	httpMinStatus       int
+	logRoutes           bool
 	logJobs             bool
+	logJobReleases      bool
+	logJobTimeouts      bool
+	logEvents           bool
+	ignoredEvents       []string
+	validationFailed    bool
+	validationMessages  bool
+	memoryTracking      bool
+	leakThresholdMB     int
+	bootSkipMB          int
 	logOutgoingFailures bool
 	ignoredPaths        []string
 	redactKeys          []string
@@ -57,21 +68,31 @@ func (pkg) Register(app *laravel.Registrar) error {
 	env, cfg := app.Env(), app.Config()
 	s := readSettings(env, cfg)
 	if !env.Bool("OWLOGS_ENABLED", true) || s.apiKey == "" {
+		registered.Store(nil)
+
 		return nil
 	}
 
 	a := newAgent(s)
+	registered.Store(a)
 	app.LogHandler(func(next slog.Handler) slog.Handler { return &handler{next: next, agent: a} })
 	app.Middleware(func(m *laravel.Middleware) {
 		m.Global.Prepend(&requestMiddleware{agent: a})
-		m.Web.Append(routeMiddleware{})
-		m.API.Append(routeMiddleware{})
+		m.Web.Append(routeMiddleware{agent: a})
+		m.API.Append(routeMiddleware{agent: a})
 	})
+	if s.validationFailed {
+		app.Errors(web.Errors{Respond: a.validationFailed})
+	}
 	if s.logJobs {
 		app.Listeners(
 			laravel.Listen[queue.JobProcessed](a.jobProcessed),
 			laravel.Listen[queue.JobFailed](a.jobFailed),
 		)
+	}
+
+	if s.logEvents {
+		app.Listeners(laravel.ListenAtDispatch[any](a.eventDispatched))
 	}
 
 	return nil
@@ -92,7 +113,17 @@ func readSettings(env *config.Env, cfg *config.Config) settings {
 		timeout:             time.Duration(max(env.Int("OWLOGS_TIMEOUT", 10), 1)) * time.Second,
 		slowQuery:           time.Duration(env.Int("OWLOGS_SLOW_QUERY_MS", 500)) * time.Millisecond,
 		httpMinStatus:       env.Int("OWLOGS_HTTP_RESPONSE_MIN_STATUS", 400),
+		logRoutes:           env.Bool("OWLOGS_AUTO_ROUTE_MATCHED", true),
 		logJobs:             env.Bool("OWLOGS_AUTO_JOBS", true),
+		logJobReleases:      env.Bool("OWLOGS_AUTO_JOB_RELEASED_AFTER_EXCEPTION", true),
+		logJobTimeouts:      env.Bool("OWLOGS_AUTO_JOB_TIMED_OUT", true),
+		logEvents:           env.Bool("OWLOGS_AUTO_EVENT_DISPATCH", false),
+		ignoredEvents:       list(env.String("OWLOGS_IGNORED_EVENTS", "")),
+		validationFailed:    env.Bool("OWLOGS_AUTO_VALIDATION_FAILED", true),
+		validationMessages:  env.Bool("OWLOGS_AUTO_VALIDATION_MESSAGES", true),
+		memoryTracking:      env.Bool("OWLOGS_MEMORY_TRACKING", false),
+		leakThresholdMB:     max(env.Int("OWLOGS_LEAK_THRESHOLD_MB", 5), 1),
+		bootSkipMB:          max(env.Int("OWLOGS_BOOT_SKIP_MB", 0), 0),
 		logOutgoingFailures: env.Bool("OWLOGS_AUTO_HTTP_CLIENT", true),
 		ignoredPaths:        list(env.String("OWLOGS_IGNORED_PATHS", "")),
 		redactKeys:          list(env.String("OWLOGS_REDACT_KEYS", defaultRedactKeys)),

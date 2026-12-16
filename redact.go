@@ -1,6 +1,7 @@
 package owlogs
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -98,7 +99,10 @@ func plain(value any) (result any) {
 		return fmt.Sprintf("%T", value)
 	}
 	var decoded any
-	if json.Unmarshal(encoded, &decoded) != nil {
+	// Numbers stay as written: a float64 would round large IDs.
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if decoder.Decode(&decoded) != nil {
 		return fmt.Sprintf("%T", value)
 	}
 

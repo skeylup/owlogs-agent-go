@@ -45,6 +45,10 @@ type row struct {
 	Runtime         string         `json:"runtime"`
 	Frames          []frame        `json:"frames,omitempty"`
 	SuppressedCount int            `json:"suppressed_count,omitempty"`
+	// lost is how many rows a dropped-rows notice stands for.
+	lost int
+	// distinct rows are never merged with an identical one (validation.failed).
+	distinct bool
 }
 
 type frame struct {
@@ -96,7 +100,7 @@ func cut(text string, limit int) string {
 // fingerprint groups the rows that repeat within one buffer.
 func (r *row) fingerprint() string {
 	return strings.Join([]string{
-		r.LevelName, r.CallerFile, strconv.Itoa(r.CallerLine), r.Message, r.UserID, r.TraceID,
+		r.LevelName, r.CallerFile, strconv.Itoa(r.CallerLine), r.Message, r.UserID, r.TraceID, r.SpanID,
 		r.QueueName, strconv.Itoa(r.JobAttempt),
 	}, "\x00")
 }

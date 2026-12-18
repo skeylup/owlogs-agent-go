@@ -21,7 +21,7 @@ import (
 )
 
 // Version is sent in the User-Agent of every batch.
-const Version = "0.2.0"
+const Version = "0.4.0"
 
 const (
 	defaultIngestURL = "https://www.owlogs.com/api/owlogs/ingest"
@@ -29,8 +29,11 @@ const (
 	shaLength        = 8
 )
 
+// settings is what the OWLOGS_* variables say. rulesURL is where the
+// workspace's interception rules are fetched, empty when they are off.
 type settings struct {
 	apiKey, url         string
+	rulesURL            string
 	appName             string
 	appEnv              string
 	appURL              string
@@ -56,6 +59,8 @@ type settings struct {
 	logOutgoingFailures bool
 	ignoredPaths        []string
 	redactKeys          []string
+	redactBuiltin       bool
+	redactValues        bool
 	sampling            map[string]float64
 	// syncConnections are the queue connections of the sync driver.
 	syncConnections map[string]bool
@@ -71,13 +76,13 @@ func (pkg) Register(app *laravel.Registrar) error {
 	env, cfg := app.Env(), app.Config()
 	s := readSettings(env, cfg)
 	if !env.Bool("OWLOGS_ENABLED", true) || s.apiKey == "" {
-		registered.Store(nil)
+		replaceRegistered(nil)
 
 		return nil
 	}
 
 	a := newAgent(s)
-	registered.Store(a)
+	replaceRegistered(a)
 	app.LogHandler(func(next slog.Handler) slog.Handler { return &handler{next: next, agent: a} })
 	app.Middleware(func(m *laravel.Middleware) {
 		m.Global.Prepend(&requestMiddleware{agent: a})
@@ -99,6 +104,14 @@ func (pkg) Register(app *laravel.Registrar) error {
 	}
 
 	return nil
+}
+
+// replaceRegistered swaps the agent the spans report to, and ends what the
+// previous one did in the background.
+func replaceRegistered(a *agent) {
+	if previous := registered.Swap(a); previous != nil {
+		previous.close()
+	}
 }
 
 func readSettings(env *config.Env, cfg *config.Config) settings {
@@ -129,9 +142,17 @@ func readSettings(env *config.Env, cfg *config.Config) settings {
 		bootSkipMB:          max(env.Int("OWLOGS_BOOT_SKIP_MB", 0), 0),
 		logOutgoingFailures: env.Bool("OWLOGS_AUTO_HTTP_CLIENT", true),
 		ignoredPaths:        list(env.String("OWLOGS_IGNORED_PATHS", "")),
-		redactKeys:          list(env.String("OWLOGS_REDACT_KEYS", defaultRedactKeys)),
+		redactKeys:          list(env.String("OWLOGS_REDACT_KEYS", "")),
+		redactBuiltin:       env.Bool("OWLOGS_REDACT_BUILTIN", true),
+		redactValues:        env.Bool("OWLOGS_REDACT_VALUES", true),
 		sampling:            map[string]float64{},
 		syncConnections:     map[string]bool{},
+	}
+	if env.Bool("OWLOGS_RULES", true) {
+		s.rulesURL = rulesURLFrom(s.url)
+		if custom := strings.TrimSpace(env.String("OWLOGS_RULES_URL", "")); custom != "" {
+			s.rulesURL = validRulesURL(custom)
+		}
 	}
 	for name, connection := range cfg.Queue.Connections {
 		if connection.Driver == "sync" {

@@ -54,7 +54,7 @@ func routes(route *routing.Router, _ *config.Config) {
 	route.Get("/orders/{order}", func(r *web.Request) *web.Response {
 		ctx := log.With(r.Context(), "tenant", "acme")
 		slog.InfoContext(ctx, "showing the order",
-			"order", 42, "api_token", "tok_live_123", slog.Group("card", "cvc_secret", "999", "brand", "visa"),
+			"order", 42, "api_token", "tok_live_123", slog.Group("invoice", "cvc_secret", "999", "brand", "visa"),
 			"payload", struct{ Password, Name string }{"hunter2", "Ada"})
 
 		return web.Text("ok")
@@ -127,12 +127,12 @@ func TestARequestLogCarriesTheRequestAndHidesSecrets(t *testing.T) {
 		t.Errorf("caller_file = %q", file)
 	}
 	context := row["context"].(map[string]any)
-	card := context["card"].(map[string]any)
+	invoice := context["invoice"].(map[string]any)
 	payload := context["payload"].(map[string]any)
-	if context["api_token"] != "********" || card["cvc_secret"] != "********" || payload["Password"] != "********" {
+	if context["api_token"] != "********" || invoice["cvc_secret"] != "********" || payload["Password"] != "********" {
 		t.Errorf("a secret was sent: %v", context)
 	}
-	if context["tenant"] != "acme" || card["brand"] != "visa" || payload["Name"] != "Ada" {
+	if context["tenant"] != "acme" || invoice["brand"] != "visa" || payload["Name"] != "Ada" {
 		t.Errorf("context is incomplete: %v", context)
 	}
 }

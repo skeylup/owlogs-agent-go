@@ -20,7 +20,7 @@ func TestTheAttributesAndGroupsOfALoggerAreSent(t *testing.T) {
 	rows := send(t, nil, func(ctx context.Context) {
 		base := slog.Default().With("service", "billing", "api_key", "sk_live")
 		grouped := base.WithGroup("payment").With("provider", "stripe", "secret", "whsec")
-		grouped.WithGroup("card").InfoContext(ctx, "nested", "brand", "visa", "token", "tok")
+		grouped.WithGroup("invoice").InfoContext(ctx, "nested", "brand", "visa", "token", "tok")
 		base.InfoContext(ctx, "base")
 		base.WithGroup("").WithGroup("unused").InfoContext(ctx, "empty group")
 		slog.Default().WithGroup("password").InfoContext(ctx, "secret group", "value", "hunter2")
@@ -30,7 +30,7 @@ func TestTheAttributesAndGroupsOfALoggerAreSent(t *testing.T) {
 	for i, want := range []map[string]any{
 		{"service": "billing", "api_key": "********", "payment": map[string]any{
 			"provider": "stripe", "secret": "********",
-			"card": map[string]any{"brand": "visa", "token": "********"},
+			"invoice": map[string]any{"brand": "visa", "token": "********"},
 		}},
 		// The derived loggers did not change their parent.
 		top,

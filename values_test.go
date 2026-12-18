@@ -225,13 +225,72 @@ func TestAnErrorWithoutAStackGetsOne(t *testing.T) {
 }
 
 func TestTheRedactedKeysAreConfigurable(t *testing.T) {
-	rows := send(t, map[string]string{"OWLOGS_REDACT_KEYS": " Email , ,iban"}, func(ctx context.Context) {
-		slog.InfoContext(ctx, "custom", "user_email", "a@b.c", "IBAN", "FR76", "password", "shown")
+	// OWLOGS_REDACT_KEYS adds to the built-in lists.
+	rows := send(t, map[string]string{"OWLOGS_REDACT_KEYS": " Internal , ,note_to_self"}, func(ctx context.Context) {
+		slog.InfoContext(ctx, "custom", "internal_ref", "x", "noteToSelf", "y", "password", "hidden", "shipping", "shown")
 	})
 
 	got := rows[0]["context"].(map[string]any)
-	if got["user_email"] != "********" || got["IBAN"] != "********" || got["password"] != "shown" {
+	if got["internal_ref"] != "********" || got["noteToSelf"] != "********" || got["password"] != "********" || got["shipping"] != "shown" {
 		t.Errorf("context = %v", got)
+	}
+}
+
+func TestRedactionHidesPaymentIdentityAndOneTimeCodes(t *testing.T) {
+	type customer struct {
+		Name       string `json:"name"`
+		PMType     string `json:"pm_type"`
+		PMLastFour string `json:"pm_last_four"`
+		StripeID   string `json:"stripe_id"`
+	}
+	rows := send(t, nil, func(ctx context.Context) {
+		slog.InfoContext(ctx, "stripe.webhook",
+			"payload", map[string]any{"data": map[string]any{"object": map[string]any{
+				"payment_method_details": map[string]any{"card": map[string]any{"last4": "4242"}},
+				"billing_details":        map[string]any{"email": "a@b.c"},
+				"receipt_email":          "a@b.c",
+				"shipping":               "express",
+			}}},
+			"user", customer{Name: "Ada", PMType: "visa", PMLastFour: "4242", StripeID: "cus_1"},
+			"otp", "123456",
+			"note", "client paid with 4242 4242 4242 4242 yesterday",
+		)
+	})
+
+	got := rows[0]["context"].(map[string]any)
+	object := got["payload"].(map[string]any)["data"].(map[string]any)["object"].(map[string]any)
+	for _, key := range []string{"payment_method_details", "billing_details", "receipt_email"} {
+		if object[key] != "********" {
+			t.Errorf("%s = %v", key, object[key])
+		}
+	}
+	if object["shipping"] != "express" {
+		t.Errorf("shipping = %v", object["shipping"])
+	}
+	user := got["user"].(map[string]any)
+	if user["name"] != "Ada" || user["pm_type"] != "********" || user["pm_last_four"] != "********" || user["stripe_id"] != "********" {
+		t.Errorf("user = %v", user)
+	}
+	if got["otp"] != "********" || got["note"] != "client paid with ******** yesterday" {
+		t.Errorf("context = %v", got)
+	}
+}
+
+func TestRedactionCanBeTurnedOffPartly(t *testing.T) {
+	log := func(ctx context.Context) {
+		slog.InfoContext(ctx, "custom", "password", "a", "internal_ref", "b", "note", "card 4242 4242 4242 4242")
+	}
+
+	rows := send(t, map[string]string{"OWLOGS_REDACT_BUILTIN": "false", "OWLOGS_REDACT_KEYS": "internal"}, log)
+	got := rows[0]["context"].(map[string]any)
+	if got["password"] != "a" || got["internal_ref"] != "********" || got["note"] != "card ********" {
+		t.Errorf("builtin off: context = %v", got)
+	}
+
+	rows = send(t, map[string]string{"OWLOGS_REDACT_VALUES": "false"}, log)
+	got = rows[0]["context"].(map[string]any)
+	if got["password"] != "********" || got["note"] != "card 4242 4242 4242 4242" {
+		t.Errorf("values off: context = %v", got)
 	}
 }
 

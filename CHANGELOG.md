@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 - 2026-12-18
+
+- Added: interception rules. The rules of your workspace (drop, mask or partly keep a JSON path of the context or measures, a query parameter of the URL, the IP, the user ID or the user agent) are fetched from the server in the background and applied to every row before it is sent, so the value never leaves your server. They are asked once at the start (2 second timeout) and every 10 minutes (`ETag`), never in the way of a log call or a flush; a server that fails, times out or answers something else keeps the last good rules in place. `OWLOGS_RULES=false` turns them off, `OWLOGS_RULES_URL` changes where they are fetched.
+- `hash` rules stay on the server: the agent never holds the key, so it leaves the value as logged for the server to hash.
+- `provider.Shutdown` and a second `Register` stop the fetch of the rules of the agent they replace.
+
+## 0.3.0 - 2026-12-17
+
+- Redaction v2, the same lists as the other Owlogs agents: keys are split into segments (`cardNumber` is `card`, `number`) and matched against built-in lists of secrets, payment and Stripe data (`card`, `cvc`, `last4`, `pm_type`, `stripe_id`, `payment_method`, `billing_details`, `receipt_email`...), one-time codes and 2FA (`otp`, `pin`, `mfa`...), bank details (`iban`, `account_number`...) and identity (`ssn`, `passport`, `tax_id`...). Short patterns match whole segments only: `pin` never hides `shipping`.
+- Card numbers (Luhn), IBANs and JWTs found in any string value are replaced by `********` (`OWLOGS_REDACT_VALUES=false` turns it off).
+- `OWLOGS_REDACT_BUILTIN=false` turns the built-in lists off.
+- Behaviour change: `OWLOGS_REDACT_KEYS` no longer replaces the default list, it adds your own patterns to the built-in ones, and is empty by default. A value that used to be listed there still works, it is just redundant now.
+- More values are hidden than before (for example any key with the segment `card`, such as a `card` group of attributes): check your dashboards if you relied on them.
+
 ## 0.2.0 - 2026-12-16
 
 - Measures: `owlogs.Start`, `owlogs.Stop`, `owlogs.Track` and `owlogs.Checkpoint`, sent in the `measures` of the rows. Commands and scheduled tasks need `owlogs.TracerProvider`.

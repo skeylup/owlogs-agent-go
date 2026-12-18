@@ -93,7 +93,7 @@ func TestAValueThatHoldsItselfBecomesItsType(t *testing.T) {
 }
 
 func TestASecretParameterIsHiddenEvenWhenItsNameCannotBeDecoded(t *testing.T) {
-	if got := redactor([]string{"token"}).query("token%zz=abc&page=2"); got != "token%zz=********&page=2" {
+	if got := newRedactor(false, []string{"token"}, false).query("token%zz=abc&page=2"); got != "token%zz=********&page=2" {
 		t.Errorf("query = %q", got)
 	}
 }

@@ -23,12 +23,27 @@ type fakeOwlogs struct {
 	replies []http.HandlerFunc
 	// batches holds the size of every batch received, accepted or not.
 	batches []int
+	// rulesReply answers the agent's GETs for the interception rules, 404
+	// while it is nil; rulesSeen holds what each asked for.
+	rulesReply http.HandlerFunc
+	rulesSeen  []rulesRequest
+}
+
+// rulesRequest is one GET for the interception rules.
+type rulesRequest struct {
+	path   string
+	header http.Header
 }
 
 func newFake(t *testing.T) *fakeOwlogs {
 	t.Helper()
 	f := &fakeOwlogs{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			f.serveRules(w, r)
+
+			return
+		}
 		reader, err := gzip.NewReader(r.Body)
 		if err != nil {
 			t.Error(err)
@@ -68,6 +83,34 @@ func newFake(t *testing.T) *fakeOwlogs {
 	t.Cleanup(f.Close)
 
 	return f
+}
+
+func (f *fakeOwlogs) serveRules(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.rulesSeen = append(f.rulesSeen, rulesRequest{r.URL.Path, r.Header.Clone()})
+	reply := f.rulesReply
+	f.mu.Unlock()
+	if reply == nil {
+		w.WriteHeader(http.StatusNotFound)
+
+		return
+	}
+	reply(w, r)
+}
+
+// rulesRequests are the GETs for the rules received so far.
+func (f *fakeOwlogs) rulesRequests() []rulesRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]rulesRequest{}, f.rulesSeen...)
+}
+
+// serveRulesWith answers the next GETs for the rules.
+func (f *fakeOwlogs) serveRulesWith(reply http.HandlerFunc) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rulesReply = reply
 }
 
 func (f *fakeOwlogs) received() []map[string]any {

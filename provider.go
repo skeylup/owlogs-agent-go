@@ -55,6 +55,10 @@ func (p *provider) Tracer(name string, options ...trace.TracerOption) trace.Trac
 
 // Shutdown flushes the application's provider when the application stops.
 func (p *provider) Shutdown(ctx context.Context) error {
+	if a := registered.Load(); a != nil {
+		// The application is stopping: no more fetches of the rules.
+		a.close()
+	}
 	if next, ok := p.next.(interface{ Shutdown(context.Context) error }); ok {
 		return next.Shutdown(ctx)
 	}

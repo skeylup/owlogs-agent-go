@@ -40,6 +40,9 @@ type agent struct {
 	redact       redactor
 	client       *http.Client
 	processTrace string
+	// rules is the workspace's interception rules, fetched in the background
+	// and applied to every row as it is encoded; nil when they are off.
+	rules *ruleSource
 
 	mu          sync.Mutex
 	rows        []*row
@@ -70,9 +73,9 @@ type unsentBatch struct {
 }
 
 func newAgent(s settings) *agent {
-	return &agent{
+	a := &agent{
 		settings: s,
-		redact:   redactor(s.redactKeys),
+		redact:   newRedactor(s.redactBuiltin, s.redactKeys, s.redactValues),
 		client: &http.Client{
 			Timeout: s.timeout,
 			// A redirect must not carry the API key elsewhere.
@@ -83,6 +86,17 @@ func newAgent(s settings) *agent {
 		sending:      make(chan struct{}, 1),
 		batchLimit:   maxBatchRows,
 	}
+	if s.rulesURL != "" {
+		a.rules = newRuleSource(s.rulesURL, s.apiKey)
+	}
+
+	return a
+}
+
+// close ends what the agent does in the background on its own: the fetch of
+// the rules. The rows already buffered are still sent.
+func (a *agent) close() {
+	a.rules.stop()
 }
 
 // push adds a row to the buffer. It never blocks on the network.
@@ -91,6 +105,10 @@ func (a *agent) push(out *row) {
 		return
 	}
 	out.fit()
+	// The first row starts the fetch of the rules, in a goroutine of its own:
+	// no log call waits for it, and a command that ends within a second
+	// still has its rules when it sends.
+	a.rules.start()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -145,6 +163,11 @@ func (a *agent) scheduleLocked(after time.Duration) {
 }
 
 func (a *agent) flushInBackground() {
+	// The first batch waits for the first answer about the rules, no more than
+	// a few seconds: this goroutine is the agent's, not the application's. A
+	// final flush never waits (it runs in the application's call).
+	a.rules.start()
+	a.rules.waitFirst(context.Background())
 	a.flush(context.Background(), false)
 }
 
@@ -341,7 +364,7 @@ func (a *agent) take(final bool) ([]*row, []byte, string) {
 	var encoded []json.RawMessage
 	size, count := 0, 0
 	for count < len(a.rows) && len(encoded) < max(a.batchLimit, 1) {
-		data, err := json.Marshal(a.rows[count])
+		data, err := a.encode(a.rows[count])
 		if err != nil {
 			warn("a row could not be encoded: %v", err)
 			count++
@@ -372,6 +395,17 @@ func (a *agent) take(final bool) ([]*row, []byte, string) {
 	}
 
 	return batch, body, newBatchID()
+}
+
+// encode is a row as it leaves the application: the interception rules are
+// applied to a copy, the buffered row stays as it was logged.
+func (a *agent) encode(r *row) ([]byte, error) {
+	sent, err := a.rules.sendable(r)
+	if err != nil {
+		return nil, err
+	}
+
+	return json.Marshal(sent)
 }
 
 // heads tells whether rows starts with exactly the rows of batch.

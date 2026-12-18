@@ -138,7 +138,30 @@ Elsewhere (a long-running command, a context that does not come from the unit of
 
 Differences with the PHP agent: measures travel with the context you pass, not with the process; database queries are not recorded as measures; a row already sent is never completed, so with a small `OWLOGS_BATCH_SIZE` or a long unit of work, look for the full list on the `owlogs.measures` row; that row follows `OWLOGS_LEVEL` and `OWLOGS_SAMPLE_INFO` like any other.
 
-Values whose key contains `password`, `secret`, `token`, `key`, `authorization`, `cookie`, `credit_card` or `two_factor` are replaced by `********`, in attributes and in query strings. **Messages, errors and SQL are sent as written.**
+Redaction runs before a row leaves the application, on the context, attributes, request input, job properties, measures and query strings. A key is split into lowercase segments (on every character that is not a letter or a digit, and on camelCase: `cardNumber` is `card`, `number`), then matched against built-in lists shared by every Owlogs agent:
+
+- **Secrets**: `password`, `passphrase`, `secret`, `token`, `key`, `authorization`, `cookie`, `credential`, `signature`, `csrf`, `jwt`, `bearer`, `dsn`, `session_id`, `connection_string`...
+- **Payment and Stripe**: `card`, `card_number`, `credit_card`, `cvc`, `cvv`, `last4`, `exp_month`, `exp_year`, `pm_type`, `stripe_id`, `payment_method`, `billing_details`, `customer_email`, `receipt_email`...
+- **One-time codes and 2FA**: `otp`, `totp`, `mfa`, `2fa`, `pin`, `two_factor`, `recovery_codes`, `backup_codes`, `verification_code`, `security_code`...
+- **Bank**: `iban`, `bic`, `swift`, `rib`, `account_number`, `routing_number`, `sort_code`, `bank_account`...
+- **Identity**: `ssn`, `nir`, `nif`, `nino`, `passport`, `tax_id`, `national_id`, `id_card`, `id_number`, `social_security`...
+
+Long patterns match the key with its separators removed (`credit_card` matches `creditCardNumber`); short ones match whole segments only (`pin` hides `user_pin` but never `shipping`). The whole value of a matching key is replaced by `********`, nested objects included. In every other string, card numbers (13 to 19 digits, Luhn-valid), IBANs and JWTs are replaced by `********` too. **Messages, errors and SQL are sent as written** (only the values of attributes are scanned).
+
+`OWLOGS_REDACT_KEYS` adds your own patterns to the built-in lists (matched like the long patterns above). `OWLOGS_REDACT_BUILTIN=false` turns the built-in lists off, and `OWLOGS_REDACT_VALUES=false` the card, IBAN and JWT detectors.
+
+## Interception rules
+
+Your Owlogs workspace can define rules that drop, mask or partly keep a value before it is stored: a JSON path in the context or the measures (`user.email`, `*.token`, `**.password`, `emails.*`), a query parameter of the URL, the IP, the user ID or the user agent. The agent fetches them (`GET` on the ingest URL with `/ingest` replaced by `/rules`, with your key in `X-Api-Key`) and applies them to each row right before it is encoded and sent, **so the value never leaves your server**. `drop` removes the value, `mask` replaces it with `********`, `partial` keeps the domain of an email (`***@example.com`), the network of an IP (`203.0.113.0`) or the first and last two characters of any other text (`Ad***ce`; a short text or a number is hidden whole). Keys are compared without case, and a rule on a key hides everything under it.
+
+The rules never get in the way of your application:
+
+- they are fetched in a goroutine of the agent, with a 2 second timeout, once when the first row is logged and then every 10 minutes (`ETag` and `If-None-Match`: an unchanged list costs a `304`); log calls and flushes never wait for them, and the compiled rules are swapped atomically, so rows are read without a lock;
+- anything that goes wrong (a 5xx, a timeout, a body that is not the list of rules) keeps the last good rules in place and logging as it was. A `401`, `403`, `404` or `410` is asked again in an hour, any other failure after a minute, doubling up to ten;
+- a rule the agent cannot read is skipped. `hash` rules are left to the server: the agent never holds the key, so the value goes out as logged and the server hashes it when it stores the row;
+- the first send in the background waits for the first answer about the rules (twice the timeout at most); a command that ends before the answer arrives sends its last rows without waiting, and the server applies the same rules again when it stores them.
+
+`OWLOGS_RULES=false` turns the rules off (no request is made). `OWLOGS_RULES_URL` sets where they are fetched; by default it is `OWLOGS_INGEST_URL` with its trailing `/ingest` replaced by `/rules`, and an ingest URL that does not end with `/ingest` has no rules URL (so no request) until you set one.
 
 ## Settings
 
@@ -146,8 +169,12 @@ Values whose key contains `password`, `secret`, `token`, `key`, `authorization`,
 |---|---|---|
 | `OWLOGS_ENABLED` | `true` | Turns the package off |
 | `OWLOGS_INGEST_URL` | Owlogs | Ingest endpoint |
+| `OWLOGS_RULES` | `true` | `false` turns the interception rules off: no request for them, rows go out as logged |
+| `OWLOGS_RULES_URL` | the ingest URL with `/ingest` replaced by `/rules` | Where the interception rules are fetched |
 | `OWLOGS_LEVEL` | `info` | Lowest level sent |
-| `OWLOGS_REDACT_KEYS` | see above | Comma-separated key patterns |
+| `OWLOGS_REDACT_KEYS` | | Extra key patterns, comma-separated, added to the built-in lists |
+| `OWLOGS_REDACT_BUILTIN` | `true` | `false` turns the built-in key lists off (only `OWLOGS_REDACT_KEYS` is hidden) |
+| `OWLOGS_REDACT_VALUES` | `true` | `false` turns off the card number, IBAN and JWT detectors |
 | `OWLOGS_IGNORED_PATHS` | | Paths whose failed responses are not logged, such as `broadcasting/*` |
 | `OWLOGS_HTTP_RESPONSE_MIN_STATUS` | `400` | First status logged |
 | `OWLOGS_SLOW_QUERY_MS` | `500` | Slow query threshold, `0` to turn off |
